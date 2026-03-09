@@ -1,32 +1,32 @@
 // ===== RadixTree =====
 
-use std::{mem, ptr};
+use std::ptr;
 
 #[derive(Debug)]
-pub struct RadixTree<T> {
-    branches: Vec<BranchKind<T>>,
+pub struct RadixTree {
+    nodes: Vec<Node>,
 }
 
-impl<T> Default for RadixTree<T> {
+impl Default for RadixTree {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> RadixTree<T> {
+impl RadixTree {
     pub fn new() -> Self {
-        Self { branches: vec![] }
+        Self { nodes: vec![] }
     }
 
-    pub fn insert(&mut self, key: &[u8], value: T) {
+    pub fn insert(&mut self, key: KeyRef, value: Val) {
         let mut key_ref = key;
-        let mut branches = &mut self.branches;
+        let mut nodes = &mut self.nodes;
         'a: loop {
             // cannot use Iterator here, because it will consume `branches`
             let mut i = 0;
 
-            while i < branches.len() {
-                let key = branches[i].key();
+            while i < nodes.len() {
+                let key = &nodes[i].key;
                 let len = match_prefix(key, key_ref);
                 if len == 0 {
                     i += 1;
@@ -36,10 +36,9 @@ impl<T> RadixTree<T> {
                     panic!("duplicate key");
                 }
 
-                let branch_mut = &mut branches[i];
+                let node_mut = &mut nodes[i];
                 key_ref = &key_ref[len..];
-                let branch = branch_mut.make_branch(len);
-                branches = &mut branch.branches;
+                nodes = node_mut.make_edges(len);
 
                 continue 'a;
             }
@@ -48,29 +47,29 @@ impl<T> RadixTree<T> {
         }
 
         // nothing matched, push new branch
-        branches.push(BranchKind::leaf(key_ref.into(), value));
+        nodes.push(Node { key: key_ref.into(), kind: Kind::Value(value) });
     }
 
-    pub fn get(&self, key: &[u8]) -> Option<&T> {
+    pub fn get(&self, key: &[u8]) -> Option<&Val> {
         let mut key_ref = key;
-        let mut branches = &self.branches;
+        let mut nodes = &self.nodes;
         'a: loop {
-            for branch in branches {
-                match branch {
-                    BranchKind::Branch(branch) => {
-                        if !key_ref.starts_with(&branch.key) {
+            for node in nodes {
+                match &node.kind {
+                    Kind::Edges(new_nodes) => {
+                        if !key_ref.starts_with(&node.key) {
                             continue;
                         }
-                        key_ref = &key_ref[branch.key.len()..];
-                        branches = &branch.branches;
+                        nodes = new_nodes;
+                        key_ref = &key_ref[node.key.len()..];
                         continue 'a;
                     },
-                    BranchKind::Leaf(l) => {
-                        if l.key.as_ref() != key_ref {
+                    Kind::Value(val) => {
+                        if node.key.as_ref() != key_ref {
                             continue;
                         }
-                        return Some(&l.value);
-                    }
+                        return Some(val)
+                    },
                 }
             }
             return None;
@@ -81,61 +80,43 @@ impl<T> RadixTree<T> {
 // ===== Branch =====
 
 type Key = Box<[u8]>;
-
-enum BranchKind<T> {
-    Branch(Branch<T>),
-    Leaf(Leaf<T>),
-}
+type KeyRef<'a> = &'a [u8];
+type Val = usize;
 
 #[derive(Debug)]
-struct Branch<T> {
+struct Node {
     key: Key,
-    branches: Vec<BranchKind<T>>,
+    kind: Kind,
 }
 
-#[derive(Debug)]
-struct Leaf<T> {
-    key: Key,
-    value: T,
+enum Kind {
+    Edges(Vec<Node>),
+    Value(Val)
 }
 
-impl<T> BranchKind<T> {
-    fn leaf(key: Key, value: T) -> Self {
-        Self::Leaf(Leaf { key, value })
-    }
+impl Node {
+    fn make_edges(&mut self, key_len: usize) -> &mut Vec<Node> {
+        // PERF: sometimes node that holds value contains empty `key`, for usize value, it can be
+        // inlined
+        let remake = match &self.kind {
+            Kind::Edges(_) => self.key.len() != key_len,
+            Kind::Value(_) => true,
+        };
+        if remake {
+            let prefix = self.key[..key_len].into();
+            let suffix = self.key[key_len..].into();
+            self.key = prefix;
 
-    fn key(&self) -> &[u8] {
-        match self {
-            BranchKind::Branch(b) => &b.key,
-            BranchKind::Leaf(l) => &l.key,
+            let kind = unsafe { ptr::read(&self.kind) };
+            let node = Node {
+                key: suffix,
+                kind,
+            };
+            unsafe { ptr::write(&mut self.kind, Kind::Edges(vec![node])) };
         }
-    }
-
-    fn make_branch(&mut self, key_len: usize) -> &mut Branch<T> {
-        let leaf = match self {
-            BranchKind::Branch(b) => {
-                if b.key.len() != key_len {
-                    let (prefix, suffix) = b.key.split_at(key_len);
-                    let new_branch = Branch { key: prefix.into(), branches: vec![] };
-                    b.key = suffix.into();
-                    let old_branch = mem::replace(b, new_branch);
-                    b.branches.push(BranchKind::Branch(old_branch));
-                }
-                return b
-            },
-            BranchKind::Leaf(l) => l,
-        };
-        let prefix = leaf.key[..key_len].into();
-        let suffix = leaf.key[key_len..].into();
-        let leaf = unsafe { ptr::read(leaf) };
-        let branch = Branch {
-            key: prefix,
-            branches: vec![BranchKind::leaf(suffix, leaf.value)],
-        };
-        unsafe { ptr::write(self, BranchKind::Branch(branch)) };
-        match self {
-            BranchKind::Branch(branch) => branch,
-            _ => unreachable!(),
+        match &mut self.kind {
+            Kind::Edges(nodes) => nodes,
+            Kind::Value(_) => unsafe { std::hint::unreachable_unchecked() },
         }
     }
 }
@@ -144,11 +125,11 @@ fn match_prefix(k1: &[u8], k2: &[u8]) -> usize {
     k1.iter().zip(k2).map_while(|(c1, c2)|(c1 == c2).then_some(1)).sum()
 }
 
-impl<T: std::fmt::Debug> std::fmt::Debug for BranchKind<T> {
+impl std::fmt::Debug for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Branch(b) => b.fmt(f),
-            Self::Leaf(l) => l.fmt(f),
+            Self::Edges(b) => b.fmt(f),
+            Self::Value(v) => f.debug_tuple("Value").field(v).finish(),
         }
     }
 }
@@ -159,8 +140,6 @@ impl<T: std::fmt::Debug> std::fmt::Debug for BranchKind<T> {
 fn test_radix_tree() {
     let mut tree = RadixTree::new();
     let mut expect_map = Vec::<(&'static [u8], _)>::new();
-
-    assert!(tree.get(b"binding").is_none());
 
     macro_rules! insert {
         ($key:expr, $val:expr) => {
@@ -179,6 +158,8 @@ fn test_radix_tree() {
         }
     }
 
+    assert!(tree.get(b"binding").is_none());
+
     insert!(b"binding", 42);
     insert!(b"building", 49);
     assert_tree!();
@@ -191,5 +172,16 @@ fn test_radix_tree() {
 
     insert!(b"triple attempt", 55);
     assert_tree!();
+
+    insert!(b"grind", 59);
+    assert_tree!();
+}
+
+#[test]
+#[should_panic]
+fn test_duplicate_panic() {
+    let mut tree = RadixTree::new();
+    tree.insert(b"car", 5);
+    tree.insert(b"car", 7);
 }
 
